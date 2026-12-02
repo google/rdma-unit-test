@@ -115,7 +115,7 @@ TEST_P(MixedQpModeTest, StressTest) {
   CreateSetUpRcQps(initiator, target, kNumRcQps);
 
   for (uint32_t qp_id = 0; qp_id < initiator.num_qps(); ++qp_id) {
-    if (initiator.qp_state(0)->is_rc()) {
+    if (initiator.qp_state(qp_id)->is_rc()) {
       initiator.qp_state(qp_id)->set_op_generator(&rc_op_generator);
     } else {
       initiator.qp_state(qp_id)->set_op_generator(&ud_op_generator);

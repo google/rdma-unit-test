@@ -83,7 +83,7 @@ class IntrospectionRxe : public NicIntrospection {
          "Hardware does not support CPU-NIC-coherent RDMA atomics."},
         {{"StressTest", "AtomicCmpAndSwapCpuRdmaRace"},
          "Hardware does not support CPU-NIC-coherent RDMA atomics."},
-        {{"QpStateTest", "QpIdRollover"}, "b/400217404"},
+        {{"QpStateTest", "QpIdRollover"}, ""},
         // Does not handle overflow well.
         {{"SrqTest", "OverflowSrq"}, ""},
     };

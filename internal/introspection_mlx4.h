@@ -91,7 +91,7 @@ class IntrospectionMlx4 : public NicIntrospection {
          "Hardware does not support CPU-NIC-coherent RDMA atomics."},
         {{"StressTest", "AtomicCmpAndSwapCpuRdmaRace"},
          "Hardware does not support CPU-NIC-coherent RDMA atomics."},
-        {{"QpStateTest", "QpIdRollover"}, "b/400217404"},
+        {{"QpStateTest", "QpIdRollover"}, ""},
     };
     return deviations;
   }

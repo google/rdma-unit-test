@@ -204,6 +204,7 @@ cc_library(
         ":system_libibverbs",
         "//internal:verbs_attribute",
         "//public:introspection",
+        "//public:page_size",
         "//public:rdma_memblock",
         "//public:status_matchers",
         "//public:verbs_helper_suite",

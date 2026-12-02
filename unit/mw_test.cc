@@ -298,7 +298,11 @@ TEST_P(MwGeneralTest, DeregMrWhenBound) {
                                     setup.mr, setup.buffer.data(), mw->rkey),
         IsOkAndHolds(IBV_WC_REM_OP_ERR));
   } else {
-    EXPECT_EQ(result, EBUSY);
+    // IBTA 10.6.7.2.6 makes it an error to deregister an MR that still has
+    // MWs bound and allows the CI to reject the operation, but it does not
+    // specify the error code. Accept any failure (EBUSY, EINVAL, ...) instead
+    // of requiring a particular one.
+    EXPECT_NE(result, 0);
     EXPECT_THAT(
         verbs_util::ExecuteRdmaRead(setup.local_qp, setup.buffer.span(),
                                     setup.mr, setup.buffer.data(), mw->rkey),
@@ -407,6 +411,16 @@ TEST_F(MwType1Test, BindType1WhenQpError) {
               IsOkAndHolds(IBV_WC_WR_FLUSH_ERR));
 }
 
+TEST_F(MwType1Test, BindZeroBasedRejected) {
+  ASSERT_OK_AND_ASSIGN(BasicSetup setup, CreateBasicSetup());
+  ibv_mw* mw = ibv_.AllocMw(setup.pd, IBV_MW_TYPE_1);
+  ASSERT_THAT(mw, NotNull());
+  ibv_mw_bind bind_args = verbs_util::CreateType1MwBindWr(
+      /*wr_id=*/1, setup.buffer.span(), setup.mr,
+      IBV_ACCESS_REMOTE_READ | IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_ZERO_BASED);
+  EXPECT_EQ(ibv_bind_mw(setup.remote_qp, mw, &bind_args), EINVAL);
+}
+
 class MwType2Test : public LoopbackFixture {
  protected:
   // Only the last 8 bit of the R_Key is owned by the user.
@@ -421,6 +435,50 @@ class MwType2Test : public LoopbackFixture {
     }
   }
 };
+
+TEST_F(MwType2Test, PipelinedBindAndLocalInvalidate) {
+  ASSERT_OK_AND_ASSIGN(BasicSetup setup, CreateBasicSetup());
+  ibv_mw* mw = ibv_.AllocMw(setup.pd, IBV_MW_TYPE_2);
+  ASSERT_THAT(mw, NotNull());
+
+  // Post a batch of back-to-back Type 2 MW bind and local invalidate WRs on the
+  // same MW without waiting for completions in between to verify hardware SQ
+  // ordering of BIND_MW and LOCAL_INV on the same STAG index.
+  constexpr int kIterations = 32;
+  std::vector<ibv_send_wr> wrs;
+  wrs.reserve(2 * kIterations + 1);
+  uint64_t wr_id = 1;
+  for (int i = 0; i < kIterations; ++i) {
+    uint32_t rkey = (mw->rkey & kIndexMask) | ((kRKey + i) & kKeyMask);
+    wrs.push_back(verbs_util::CreateType2BindWr(
+        wr_id++, mw, setup.buffer.span(), rkey, setup.mr));
+    wrs.push_back(verbs_util::CreateLocalInvalidateWr(wr_id++, rkey));
+  }
+
+  uint32_t final_rkey =
+      (mw->rkey & kIndexMask) | ((kRKey + kIterations) & kKeyMask);
+  wrs.push_back(verbs_util::CreateType2BindWr(wr_id++, mw, setup.buffer.span(),
+                                              final_rkey, setup.mr));
+
+  for (size_t i = 0; i + 1 < wrs.size(); ++i) {
+    wrs[i].next = &wrs[i + 1];
+  }
+  verbs_util::PostSend(setup.remote_qp, wrs[0]);
+
+  for (size_t i = 0; i < wrs.size(); ++i) {
+    ASSERT_OK_AND_ASSIGN(ibv_wc completion,
+                         verbs_util::WaitForCompletion(setup.cq));
+    ASSERT_EQ(completion.status, IBV_WC_SUCCESS)
+        << "Failed at WR index " << i << " (wr_id=" << completion.wr_id
+        << ", opcode=" << completion.opcode << ")";
+    EXPECT_EQ(completion.wr_id, wrs[i].wr_id);
+  }
+
+  EXPECT_THAT(
+      verbs_util::ExecuteRdmaRead(setup.local_qp, setup.buffer.span(), setup.mr,
+                                  setup.buffer.data(), final_rkey),
+      IsOkAndHolds(IBV_WC_SUCCESS));
+}
 
 TEST_F(MwType2Test, Bind) {
   ASSERT_OK_AND_ASSIGN(BasicSetup setup, CreateBasicSetup());
@@ -627,7 +685,11 @@ TEST_F(MwType2Test, DeregMrWhenBound) {
         IsOkAndHolds(IBV_WC_REM_ACCESS_ERR));
 
   } else {
-    EXPECT_EQ(result, EBUSY);
+    // IBTA 10.6.7.2.6 makes it an error to deregister an MR that still has
+    // MWs bound and allows the CI to reject the operation, but it does not
+    // specify the error code. Accept any failure (EBUSY, EINVAL, ...) instead
+    // of requiring a particular one.
+    EXPECT_NE(result, 0);
     EXPECT_THAT(
         verbs_util::ExecuteRdmaRead(setup.local_qp, setup.buffer.span(),
                                     setup.mr, setup.buffer.data(), mw->rkey),

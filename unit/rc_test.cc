@@ -39,6 +39,7 @@
 #include "infiniband/verbs.h"
 #include "internal/verbs_attribute.h"
 #include "public/introspection.h"
+#include "public/page_size.h"
 #include "public/rdma_memblock.h"
 
 #include "public/status_matchers.h"
@@ -2642,6 +2643,112 @@ TEST_F(LoopbackRcQpTest, FlushErrorPollTogether) {
 
   EXPECT_EQ(verbs_util::GetQpState(local.qp), IBV_QPS_ERR);
   EXPECT_EQ(verbs_util::GetQpState(remote.qp), IBV_QPS_RTS);
+}
+
+// Checks that an atomic operation stored the original remote value in exactly
+// the 8 bytes at `offset` of `buffer`, which was filled with `fill` before the
+// operation. No byte of `expected` may be equal to `fill`.
+void ExpectAtomicResultAt(const RdmaMemBlock& buffer, size_t offset,
+                          uint64_t expected, uint8_t fill) {
+  uint64_t stored;
+  memcpy(&stored, buffer.data() + offset, sizeof(stored));
+  EXPECT_EQ(stored, expected)
+      << absl::StrFormat("stored 0x%016x, expected 0x%016x", stored, expected);
+
+  absl::Span<uint8_t> bytes = buffer.span();
+  auto modified = [fill](uint8_t byte) { return byte != fill; };
+  const size_t first =
+      std::find_if(bytes.begin(), bytes.end(), modified) - bytes.begin();
+  const size_t end =
+      bytes.rend() - std::find_if(bytes.rbegin(), bytes.rend(), modified);
+  EXPECT_EQ(first, offset) << "offset of the first modified byte";
+  EXPECT_EQ(end, offset + sizeof(stored))
+      << "offset one past the last modified byte";
+}
+
+// The local SGE of an atomic operation receives the original remote value.
+// Only the remote address has to be 8-byte aligned; the local SGE may be at
+// any address, including one where its 8 bytes straddle a page boundary.
+TEST_F(LoopbackRcQpTest, AtomicFetchAddUnalignedLocalSge) {
+  static constexpr uint64_t kOriginal = 0x1122334455667788;
+  static constexpr uint64_t kAdd = 0x10;
+  Client local, remote;
+  ASSERT_OK_AND_ASSIGN(std::tie(local, remote), CreateConnectedClientsPair());
+  // A page-aligned, two-page buffer for the result, so that the boundary
+  // between its pages is at offset kPageSize.
+  RdmaMemBlock result = ibv_.AllocAlignedBuffer(/*pages=*/2);
+  ibv_mr* result_mr = ibv_.RegMr(local.pd, result);
+  ASSERT_THAT(result_mr, NotNull());
+  uint64_t* target = reinterpret_cast<uint64_t*>(remote.buffer.data());
+
+  // Place the SGE 15 to 1 bytes before the page boundary. The first seven
+  // positions are unaligned but inside the first page, the eighth is aligned,
+  // and the last seven straddle the boundary.
+  for (size_t offset = kPageSize - 15; offset < kPageSize; ++offset) {
+    SCOPED_TRACE(absl::StrCat("local SGE at page offset ", offset,
+                              offset + sizeof(uint64_t) > kPageSize
+                                  ? " (straddles the page boundary)"
+                                  : ""));
+    std::fill_n(result.data(), result.size(), kLocalBufferContent);
+    *target = kOriginal;
+
+    ibv_sge sge = verbs_util::CreateSge(
+        result.subspan(offset, sizeof(uint64_t)), result_mr);
+    ibv_send_wr fetch_add = verbs_util::CreateFetchAddWr(
+        /*wr_id=*/1, &sge, /*num_sge=*/1, target, remote.mr->rkey, kAdd);
+    verbs_util::PostSend(local.qp, fetch_add);
+    ASSERT_OK_AND_ASSIGN(ibv_wc completion,
+                         verbs_util::WaitForCompletion(local.cq));
+    ASSERT_EQ(completion.status, IBV_WC_SUCCESS);
+    EXPECT_EQ(completion.qp_num, local.qp->qp_num);
+    EXPECT_EQ(completion.wr_id, 1);
+
+    // The remote value is updated and the value it had before is returned in
+    // the local SGE, without touching anything else in the local buffer.
+    EXPECT_EQ(*target, kOriginal + kAdd);
+    ExpectAtomicResultAt(result, offset, kOriginal, kLocalBufferContent);
+  }
+}
+
+TEST_F(LoopbackRcQpTest, AtomicCompareSwapUnalignedLocalSge) {
+  static constexpr uint64_t kOriginal = 0x1122334455667788;
+  static constexpr uint64_t kSwap = 0x8877665544332211;
+  Client local, remote;
+  ASSERT_OK_AND_ASSIGN(std::tie(local, remote), CreateConnectedClientsPair());
+  // A page-aligned, two-page buffer for the result, so that the boundary
+  // between its pages is at offset kPageSize.
+  RdmaMemBlock result = ibv_.AllocAlignedBuffer(/*pages=*/2);
+  ibv_mr* result_mr = ibv_.RegMr(local.pd, result);
+  ASSERT_THAT(result_mr, NotNull());
+  uint64_t* target = reinterpret_cast<uint64_t*>(remote.buffer.data());
+
+  // Same SGE positions as in AtomicFetchAddUnalignedLocalSge.
+  for (size_t offset = kPageSize - 15; offset < kPageSize; ++offset) {
+    SCOPED_TRACE(absl::StrCat("local SGE at page offset ", offset,
+                              offset + sizeof(uint64_t) > kPageSize
+                                  ? " (straddles the page boundary)"
+                                  : ""));
+    std::fill_n(result.data(), result.size(), kLocalBufferContent);
+    *target = kOriginal;
+
+    ibv_sge sge = verbs_util::CreateSge(
+        result.subspan(offset, sizeof(uint64_t)), result_mr);
+    ibv_send_wr cmp_swp = verbs_util::CreateCompSwapWr(
+        /*wr_id=*/1, &sge, /*num_sge=*/1, target, remote.mr->rkey,
+        /*compare_add=*/kOriginal, /*swap=*/kSwap);
+    verbs_util::PostSend(local.qp, cmp_swp);
+    ASSERT_OK_AND_ASSIGN(ibv_wc completion,
+                         verbs_util::WaitForCompletion(local.cq));
+    ASSERT_EQ(completion.status, IBV_WC_SUCCESS);
+    EXPECT_EQ(completion.qp_num, local.qp->qp_num);
+    EXPECT_EQ(completion.wr_id, 1);
+
+    // The compare matches, so the remote value is swapped. The value it had
+    // before is returned in the local SGE, without touching anything else in
+    // the local buffer.
+    EXPECT_EQ(*target, kSwap);
+    ExpectAtomicResultAt(result, offset, kOriginal, kLocalBufferContent);
+  }
 }
 
 }  // namespace

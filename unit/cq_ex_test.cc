@@ -48,6 +48,7 @@ using ::testing::NotNull;
 class CqExTest : public RdmaVerbsFixture {
  public:
   void SetUp() override {
+    RdmaVerbsFixture::SetUp();
     if (!Introspection().SupportsExtendedCqs()) {
       GTEST_SKIP() << "NIC does not support extended CQs.";
     }
@@ -157,6 +158,7 @@ TEST_F(CqExTest, AboveMaxCompVector) {
 class CqExOpTest : public BatchOpFixture {
  public:
   void SetUp() override {
+    BatchOpFixture::SetUp();
     if (!Introspection().SupportsExtendedCqs()) {
       GTEST_SKIP() << "NIC does not support extended CQs.";
     }
@@ -294,6 +296,41 @@ TEST_F(CqExOpTest, BasicPollSendCq) {
   if (support_completion_timestamp_wallclock_) {
     EXPECT_GT(ibv_wc_read_completion_wallclock_ns(send_cq), 0);
   }
+  ibv_end_poll(send_cq);
+}
+
+TEST_F(CqExOpTest, PollCompletionWithErrorStatus) {
+  ASSERT_OK_AND_ASSIGN(BasicSetup setup, CreateBasicSetup());
+  ibv_cq_init_attr_ex cq_attr = {
+      .cqe = static_cast<uint32_t>(Introspection().device_attr().max_cqe),
+      .wc_flags = GetWcFlags()};
+  ibv_cq_ex* send_cq = ibv_.CreateCqEx(setup.context, cq_attr);
+  ibv_cq_ex* recv_cq = ibv_.CreateCqEx(setup.context, cq_attr);
+  QpPair qp_pair;
+  qp_pair.send_qp = ibv_.CreateQp(setup.pd, ibv_cq_ex_to_cq(send_cq),
+                                  ibv_cq_ex_to_cq(recv_cq), IBV_QPT_RC);
+  ASSERT_THAT(qp_pair.send_qp, NotNull())
+      << "Failed to create send qp - " << errno;
+  qp_pair.recv_qp = ibv_.CreateQp(setup.pd, ibv_cq_ex_to_cq(send_cq),
+                                  ibv_cq_ex_to_cq(recv_cq), IBV_QPT_RC);
+  ASSERT_THAT(qp_pair.recv_qp, NotNull())
+      << "Failed to create recv qp - " << errno;
+  qp_pair.dst_buffer = setup.dst_memblock.span();
+  ASSERT_OK(ibv_.SetUpLoopbackRcQps(qp_pair.send_qp, qp_pair.recv_qp,
+                                    setup.port_attr));
+
+  // Post a write with an invalid rkey to generate a remote access error.
+  auto src_buffer = setup.src_memblock.subspan(0, 1);
+  ibv_sge sge = verbs_util::CreateSge(src_buffer, setup.src_mr);
+  uint32_t invalid_rkey = setup.dst_mr->rkey + 100;
+  ibv_send_wr wqe = verbs_util::CreateWriteWr(
+      /*wr_id=*/123, &sge,
+      /*num_sge=*/1, setup.dst_memblock.data(), invalid_rkey);
+  verbs_util::PostSend(qp_pair.send_qp, wqe);
+
+  ASSERT_OK(verbs_util::WaitForPollingExtendedCompletion(send_cq));
+  EXPECT_EQ(send_cq->status, IBV_WC_REM_ACCESS_ERR);
+  EXPECT_EQ(send_cq->wr_id, 123);
   ibv_end_poll(send_cq);
 }
 
@@ -468,6 +505,217 @@ TEST_F(CqExOverflowTest, RecvCqOverflow) {
   absl::SleepFor(kCompletionWaitTime);
   WaitForAndVerifyCompletions(recv_cq, recv_cq->cqe);
   verbs_util::ExpectNoExtendedCompletion(recv_cq, absl::Seconds(1));
+}
+
+// Verifies the opcode, wc_flags, immediate data and invalidated rkey that the
+// extended CQ polling API (ibv_start_poll() and friends) reports for receive
+// completions. They must match what ibv_poll_cq() reports for the same
+// operations (see the equivalent LoopbackRcQpTest cases in rc_test.cc).
+class CqExRecvCompletionTest : public CqExOpTest {
+ protected:
+  static constexpr uint32_t kMessageSize = 64;
+  static constexpr uint32_t kImmData = 0xBADDCAFE;
+  static constexpr uint64_t kRecvWcFlags =
+      IBV_WC_EX_WITH_BYTE_LEN | IBV_WC_EX_WITH_IMM | IBV_WC_EX_WITH_QP_NUM;
+
+  struct ExtendedCqQpPair {
+    ibv_cq_ex* send_cq;
+    ibv_cq_ex* recv_cq;
+    ibv_cq* other_cq;
+    ibv_qp* requester;
+    ibv_qp* responder;
+  };
+
+  // Fields read from a single completion on an extended CQ.
+  struct ExtendedWc {
+    ibv_wc_status status;
+    uint64_t wr_id;
+    ibv_wc_opcode opcode;
+    unsigned int wc_flags;
+    uint32_t byte_len;
+    uint32_t qp_num;
+    uint32_t imm_data = 0;
+    uint32_t invalidated_rkey = 0;
+  };
+
+  bool SupportsRecvWcFlags(ibv_context* context) {
+    return verbs_util::CheckExtendedCompletionHasCapability(context,
+                                                            kRecvWcFlags);
+  }
+
+  absl::StatusOr<ExtendedCqQpPair> CreateExtendedCqQpPair(BasicSetup& setup) {
+    ExtendedCqQpPair pair;
+    ibv_cq_init_attr_ex cq_attr = {.cqe = verbs_util::kDefaultMaxWr,
+                                   .wc_flags = GetWcFlags() | kRecvWcFlags};
+    pair.send_cq = ibv_.CreateCqEx(setup.context, cq_attr);
+    pair.recv_cq = ibv_.CreateCqEx(setup.context, cq_attr);
+    pair.other_cq = ibv_.CreateCq(setup.context);
+    if (!pair.send_cq || !pair.recv_cq || !pair.other_cq) {
+      return absl::InternalError("Failed to create CQs.");
+    }
+    pair.requester = ibv_.CreateQp(setup.pd, ibv_cq_ex_to_cq(pair.send_cq),
+                                   pair.other_cq, IBV_QPT_RC);
+    pair.responder = ibv_.CreateQp(setup.pd, pair.other_cq,
+                                   ibv_cq_ex_to_cq(pair.recv_cq), IBV_QPT_RC);
+    if (!pair.requester || !pair.responder) {
+      return absl::InternalError("Failed to create QPs.");
+    }
+    RETURN_IF_ERROR(ibv_.SetUpLoopbackRcQps(pair.requester, pair.responder,
+                                            setup.port_attr));
+    return pair;
+  }
+
+  void PostResponderRecv(BasicSetup& setup, ExtendedCqQpPair& pair) {
+    ibv_sge sge = verbs_util::CreateSge(
+        setup.dst_memblock.subspan(0, kMessageSize), setup.dst_mr);
+    ibv_recv_wr recv =
+        verbs_util::CreateRecvWr(/*wr_id=*/0, &sge, /*num_sge=*/1);
+    verbs_util::PostRecv(pair.responder, recv);
+  }
+
+  ibv_sge CreateRequesterSge(BasicSetup& setup) {
+    return verbs_util::CreateSge(setup.src_memblock.subspan(0, kMessageSize),
+                                 setup.src_mr);
+  }
+
+  // Polls one completion with the extended CQ API and ends the poll session.
+  absl::StatusOr<ExtendedWc> PollExtendedWc(ibv_cq_ex* cq) {
+    RETURN_IF_ERROR(verbs_util::WaitForPollingExtendedCompletion(cq));
+    ExtendedWc wc{.status = cq->status,
+                  .wr_id = cq->wr_id,
+                  .opcode = ibv_wc_read_opcode(cq),
+                  .wc_flags = ibv_wc_read_wc_flags(cq),
+                  .byte_len = ibv_wc_read_byte_len(cq),
+                  .qp_num = ibv_wc_read_qp_num(cq)};
+    if (wc.wc_flags & IBV_WC_WITH_IMM) {
+      wc.imm_data = ibv_wc_read_imm_data(cq);
+    }
+    if (wc.wc_flags & IBV_WC_WITH_INV) {
+      wc.invalidated_rkey = ibv_wc_read_invalidated_rkey(cq);
+    }
+    ibv_end_poll(cq);
+    return wc;
+  }
+
+  void VerifyRequesterWc(ExtendedCqQpPair& pair, ibv_wc_opcode opcode) {
+    ASSERT_OK_AND_ASSIGN(ExtendedWc wc, PollExtendedWc(pair.send_cq));
+    EXPECT_EQ(wc.status, IBV_WC_SUCCESS);
+    EXPECT_EQ(wc.opcode, opcode);
+    EXPECT_EQ(wc.qp_num, pair.requester->qp_num);
+    EXPECT_EQ(wc.wr_id, 1);
+  }
+};
+
+TEST_F(CqExRecvCompletionTest, Send) {
+  ASSERT_OK_AND_ASSIGN(BasicSetup setup, CreateBasicSetup());
+  if (!SupportsRecvWcFlags(setup.context)) {
+    GTEST_SKIP() << "Extended CQs do not support byte_len/imm_data/qp_num.";
+  }
+  ASSERT_OK_AND_ASSIGN(ExtendedCqQpPair pair, CreateExtendedCqQpPair(setup));
+  PostResponderRecv(setup, pair);
+  ibv_sge sge = CreateRequesterSge(setup);
+  ibv_send_wr send = verbs_util::CreateSendWr(/*wr_id=*/1, &sge, /*num_sge=*/1);
+  verbs_util::PostSend(pair.requester, send);
+
+  ASSERT_NO_FATAL_FAILURE(VerifyRequesterWc(pair, IBV_WC_SEND));
+  ASSERT_OK_AND_ASSIGN(ExtendedWc wc, PollExtendedWc(pair.recv_cq));
+  EXPECT_EQ(wc.status, IBV_WC_SUCCESS);
+  EXPECT_EQ(wc.opcode, IBV_WC_RECV);
+  EXPECT_EQ(wc.qp_num, pair.responder->qp_num);
+  EXPECT_EQ(wc.wr_id, 0);
+  EXPECT_EQ(wc.byte_len, kMessageSize);
+  EXPECT_EQ(wc.wc_flags & IBV_WC_WITH_IMM, 0u);
+  EXPECT_EQ(wc.wc_flags & IBV_WC_WITH_INV, 0u);
+}
+
+TEST_F(CqExRecvCompletionTest, SendWithImm) {
+  ASSERT_OK_AND_ASSIGN(BasicSetup setup, CreateBasicSetup());
+  if (!SupportsRecvWcFlags(setup.context)) {
+    GTEST_SKIP() << "Extended CQs do not support byte_len/imm_data/qp_num.";
+  }
+  ASSERT_OK_AND_ASSIGN(ExtendedCqQpPair pair, CreateExtendedCqQpPair(setup));
+  PostResponderRecv(setup, pair);
+  ibv_sge sge = CreateRequesterSge(setup);
+  ibv_send_wr send = verbs_util::CreateSendWr(/*wr_id=*/1, &sge, /*num_sge=*/1);
+  send.opcode = IBV_WR_SEND_WITH_IMM;
+  // Like rc_test.cc, assume both sides have the same endianness.
+  send.imm_data = kImmData;
+  verbs_util::PostSend(pair.requester, send);
+
+  ASSERT_NO_FATAL_FAILURE(VerifyRequesterWc(pair, IBV_WC_SEND));
+  ASSERT_OK_AND_ASSIGN(ExtendedWc wc, PollExtendedWc(pair.recv_cq));
+  EXPECT_EQ(wc.status, IBV_WC_SUCCESS);
+  EXPECT_EQ(wc.opcode, IBV_WC_RECV);
+  EXPECT_EQ(wc.qp_num, pair.responder->qp_num);
+  EXPECT_EQ(wc.wr_id, 0);
+  EXPECT_EQ(wc.byte_len, kMessageSize);
+  EXPECT_NE(wc.wc_flags & IBV_WC_WITH_IMM, 0u);
+  EXPECT_EQ(wc.wc_flags & IBV_WC_WITH_INV, 0u);
+  EXPECT_EQ(wc.imm_data, kImmData);
+}
+
+TEST_F(CqExRecvCompletionTest, RdmaWriteWithImm) {
+  ASSERT_OK_AND_ASSIGN(BasicSetup setup, CreateBasicSetup());
+  if (!SupportsRecvWcFlags(setup.context)) {
+    GTEST_SKIP() << "Extended CQs do not support byte_len/imm_data/qp_num.";
+  }
+  ASSERT_OK_AND_ASSIGN(ExtendedCqQpPair pair, CreateExtendedCqQpPair(setup));
+  // WRITE_WITH_IMM consumes a receive WQE but does not touch its buffer.
+  PostResponderRecv(setup, pair);
+  ibv_sge sge = CreateRequesterSge(setup);
+  ibv_send_wr write = verbs_util::CreateWriteWithImmWr(
+      /*wr_id=*/1, &sge, /*num_sge=*/1, setup.dst_memblock.data(),
+      setup.dst_mr->rkey, kImmData);
+  verbs_util::PostSend(pair.requester, write);
+
+  ASSERT_NO_FATAL_FAILURE(VerifyRequesterWc(pair, IBV_WC_RDMA_WRITE));
+  ASSERT_OK_AND_ASSIGN(ExtendedWc wc, PollExtendedWc(pair.recv_cq));
+  EXPECT_EQ(wc.status, IBV_WC_SUCCESS);
+  EXPECT_EQ(wc.opcode, IBV_WC_RECV_RDMA_WITH_IMM);
+  EXPECT_EQ(wc.qp_num, pair.responder->qp_num);
+  EXPECT_EQ(wc.wr_id, 0);
+  EXPECT_EQ(wc.byte_len, kMessageSize);
+  EXPECT_NE(wc.wc_flags & IBV_WC_WITH_IMM, 0u);
+  EXPECT_EQ(wc.wc_flags & IBV_WC_WITH_INV, 0u);
+  EXPECT_EQ(wc.imm_data, kImmData);
+}
+
+TEST_F(CqExRecvCompletionTest, SendWithInvalidate) {
+  if (!Introspection().SupportsType2()) {
+    GTEST_SKIP() << "Needs type 2 MW and SendWithInvalidate.";
+  }
+  ASSERT_OK_AND_ASSIGN(BasicSetup setup, CreateBasicSetup());
+  if (!SupportsRecvWcFlags(setup.context)) {
+    GTEST_SKIP() << "Extended CQs do not support byte_len/imm_data/qp_num.";
+  }
+  ASSERT_OK_AND_ASSIGN(ExtendedCqQpPair pair, CreateExtendedCqQpPair(setup));
+  // Bind a type 2 MW on the responder for the requester to invalidate.
+  static constexpr uint32_t kMwRkey = 0xBA;
+  ibv_mw* mw = ibv_.AllocMw(setup.pd, IBV_MW_TYPE_2);
+  ASSERT_THAT(mw, NotNull());
+  ASSERT_THAT(
+      verbs_util::ExecuteType2MwBind(
+          pair.responder, mw, setup.dst_memblock.subspan(0, kMessageSize),
+          kMwRkey, setup.dst_mr),
+      IsOkAndHolds(IBV_WC_SUCCESS));
+
+  PostResponderRecv(setup, pair);
+  ibv_sge sge = CreateRequesterSge(setup);
+  ibv_send_wr send = verbs_util::CreateSendWr(/*wr_id=*/1, &sge, /*num_sge=*/1);
+  send.opcode = IBV_WR_SEND_WITH_INV;
+  send.invalidate_rkey = mw->rkey;
+  verbs_util::PostSend(pair.requester, send);
+
+  ASSERT_NO_FATAL_FAILURE(VerifyRequesterWc(pair, IBV_WC_SEND));
+  ASSERT_OK_AND_ASSIGN(ExtendedWc wc, PollExtendedWc(pair.recv_cq));
+  EXPECT_EQ(wc.status, IBV_WC_SUCCESS);
+  EXPECT_EQ(wc.opcode, IBV_WC_RECV);
+  EXPECT_EQ(wc.qp_num, pair.responder->qp_num);
+  EXPECT_EQ(wc.wr_id, 0);
+  EXPECT_EQ(wc.byte_len, kMessageSize);
+  EXPECT_EQ(wc.wc_flags & IBV_WC_WITH_IMM, 0u);
+  EXPECT_NE(wc.wc_flags & IBV_WC_WITH_INV, 0u);
+  EXPECT_EQ(wc.invalidated_rkey, mw->rkey);
 }
 
 }  // namespace rdma_unit_test

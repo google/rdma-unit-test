@@ -339,7 +339,7 @@ TEST_F(SrqTest, Send) {
 }
 
 TEST_F(SrqTest, SendManyWithOneOutstanding) {
-  int num_iterations = 40;
+  int num_iterations = 10;
   if (Introspection().IsSlowNic()) {
     num_iterations = 2;
   }

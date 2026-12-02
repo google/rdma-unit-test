@@ -14,7 +14,6 @@
 
 #include <errno.h>
 
-#include <array>
 #include <cstdlib>
 #include <ios>
 #include <thread>  // NOLINT
@@ -170,23 +169,26 @@ TEST_F(DeviceLimitTest, MaxCqMixed) {
 
 TEST_F(DeviceLimitTest, MaxMr) {
   ASSERT_OK_AND_ASSIGN(ibv_context * context, ibv_.OpenDevice());
+  int max_mr = Introspection().device_attr().max_mr;
 
   // ib_umem_get uses pin_user_pages_fast (introduced in 5.6) to pin user space
   // pages in memory. For pin_user_pages* functions, the page's refcount will be
-  // incremented by (1U << 10). As a result, multiple user buffers are needed to
-  // not overflow the 32 bits (atomic_t) refcount in order to exercise 4M MRs.
-  constexpr int kNumUserBuffers = 2;
-  std::array<RdmaMemBlock, kNumUserBuffers> buffers;
-  for (size_t i = 0; i < buffers.size(); ++i) {
-    buffers[i] = ibv_.AllocBuffer(/*pages=*/1);
+  // incremented by (1U << 10). The refcount is a 32-bit atomic_t, and kernels
+  // with folio refcount limits refuse new pins once it reaches
+  // INT_MAX - (1U << 26), which is about 2.03M pins of one page. Use enough
+  // user buffers that no page takes more than 1M pins.
+  constexpr int kMaxPinsPerBuffer = 1 << 20;
+  const int num_buffers = max_mr / kMaxPinsPerBuffer + 1;
+  std::vector<RdmaMemBlock> buffers(num_buffers);
+  for (RdmaMemBlock& buffer : buffers) {
+    buffer = ibv_.AllocBuffer(/*pages=*/1);
   }
 
   ibv_pd* pd = ibv_.AllocPd(context);
   ASSERT_THAT(pd, NotNull());
-  int max_mr = Introspection().device_attr().max_mr;
   int actual_max = 0;
   for (int i = 0; i < max_mr + kErrorMax + 10; ++i) {
-    if (ibv_.RegMr(pd, buffers[i % kNumUserBuffers]) != nullptr) {
+    if (ibv_.RegMr(pd, buffers[i % num_buffers]) != nullptr) {
       ++actual_max;
     } else {
       break;

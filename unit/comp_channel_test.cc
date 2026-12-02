@@ -16,7 +16,10 @@
 #include <sys/poll.h>
 #include <sys/time.h>
 
+#include <algorithm>
+#include <atomic>
 #include <cstdint>
+#include <thread>  // NOLINT
 #include <vector>
 
 #include "gmock/gmock.h"
@@ -174,10 +177,11 @@ class CompChannelTest : public RdmaVerbsFixture {
     ASSERT_EQ(completion.opcode, IBV_WC_RECV);
   }
 
-  static bool IsReady(ibv_comp_channel* channel) {
+  static bool IsReady(ibv_comp_channel* channel,
+                      absl::Duration timeout = kPollRetryTimeout) {
     pollfd pfd = {.fd = channel->fd, .events = POLLIN};
     int result;
-    absl::Time stop = absl::Now() + kPollRetryTimeout;
+    absl::Time stop = absl::Now() + timeout;
     while (absl::Now() < stop) {
       result = poll(&pfd, 1, kPollTimeout);
       if (result < 0) {
@@ -485,6 +489,250 @@ TEST_F(CompChannelTest, NoSpuriousEvents) {
   // processed and no more are expected.
   ASSERT_EQ(ibv_req_notify_cq(setup.local.cq, kNotifyAny), 0);
   ASSERT_FALSE(IsReady(setup.local.channel));
+}
+
+// Stresses the race between (re)arming a CQ and a completion that is on its
+// way to that CQ, while background traffic keeps the device busy.
+//
+// Only behavior required of every provider is asserted: once a consumer has
+// armed a CQ and then polled it empty, any completion that shows up afterwards
+// was added after the arm and must generate a completion event. Extra events
+// are tolerated.
+//
+// Each round posts Write 1 and Write 2 together and targets one of two consumer
+// sequences, with a feedback loop steering Write 2's completion to land right
+// around the arm:
+//   kRearmWithoutPoll: Event for Write 1 -> arm -> poll.
+//     The consumer has not polled since the last event, so the arm does not
+//     advance the consumer index.
+//   kPollBeforeRearm: Event for Write 1 -> poll -> arm -> poll.
+TEST_F(CompChannelTest, SecondDbInflightCqeRaceWithBackgroundTraffic) {
+  ASSERT_OK_AND_ASSIGN(BasicSetup setup, CreateBasicSetup());
+
+  // Background traffic: large Writes on separate QPs and CQs. The queues are
+  // deep enough that the thread driving them can sleep between refills instead
+  // of competing with the consumer below for CPU.
+  static constexpr int kFloodQps = 4;
+  static constexpr int kFloodDepth = 16;
+  static constexpr absl::Duration kFloodRefillInterval = absl::Milliseconds(1);
+  static constexpr int kFloodPages = 16;
+  RdmaMemBlock flood_buffer = ibv_.AllocBuffer(kFloodPages);
+  ibv_mr* flood_mr = ibv_.RegMr(setup.pd, flood_buffer);
+  ASSERT_THAT(flood_mr, NotNull());
+  ibv_sge flood_sge = verbs_util::CreateSge(flood_buffer.span(), flood_mr);
+  struct FloodQp {
+    ibv_cq* cq;
+    ibv_qp* qp;
+    int outstanding = 0;
+  };
+  std::vector<FloodQp> flood(kFloodQps);
+  ibv_cq* flood_remote_cq = ibv_.CreateCq(setup.context);
+  ASSERT_THAT(flood_remote_cq, NotNull());
+  for (FloodQp& f : flood) {
+    f.cq = ibv_.CreateCq(setup.context);
+    ASSERT_THAT(f.cq, NotNull());
+    f.qp = ibv_.CreateQp(setup.pd, f.cq);
+    ASSERT_THAT(f.qp, NotNull());
+    ibv_qp* remote_qp = ibv_.CreateQp(setup.pd, flood_remote_cq);
+    ASSERT_THAT(remote_qp, NotNull());
+    ASSERT_OK(ibv_.SetUpLoopbackRcQps(f.qp, remote_qp, setup.port_attr));
+  }
+
+  std::atomic<bool> stop_flood = false;
+  std::atomic<int> flood_errors = 0;
+  std::atomic<uint64_t> flood_completions = 0;
+  std::thread flood_thread([&]() {
+    static constexpr absl::Duration kFloodDrainTimeout = absl::Seconds(10);
+    absl::Time drain_deadline = absl::InfiniteFuture();
+    while (true) {
+      const bool stopping = stop_flood.load(std::memory_order_relaxed);
+      if (stopping && drain_deadline == absl::InfiniteFuture()) {
+        drain_deadline = absl::Now() + kFloodDrainTimeout;
+      }
+      int total_outstanding = 0;
+      for (FloodQp& f : flood) {
+        ibv_wc wcs[kFloodDepth];
+        const int polled = ibv_poll_cq(f.cq, kFloodDepth, wcs);
+        if (polled < 0) {
+          flood_errors.fetch_add(1, std::memory_order_relaxed);
+          return;
+        }
+        for (int i = 0; i < polled; ++i) {
+          if (wcs[i].status != IBV_WC_SUCCESS) {
+            flood_errors.fetch_add(1, std::memory_order_relaxed);
+          }
+        }
+        f.outstanding -= polled;
+        flood_completions.fetch_add(polled, std::memory_order_relaxed);
+        while (!stopping && f.outstanding < kFloodDepth) {
+          ibv_send_wr wr = verbs_util::CreateWriteWr(
+              /*wr_id=*/1, &flood_sge, /*num_sge=*/1, flood_buffer.data(),
+              flood_mr->rkey);
+          ibv_send_wr* bad_wr = nullptr;
+          if (ibv_post_send(f.qp, &wr, &bad_wr) != 0) {
+            flood_errors.fetch_add(1, std::memory_order_relaxed);
+            return;
+          }
+          ++f.outstanding;
+        }
+        total_outstanding += f.outstanding;
+      }
+      if (stopping &&
+          (total_outstanding == 0 || absl::Now() > drain_deadline)) {
+        if (total_outstanding != 0) {
+          flood_errors.fetch_add(1, std::memory_order_relaxed);
+        }
+        return;
+      }
+      absl::SleepFor(kFloodRefillInterval);
+    }
+  });
+
+  static constexpr absl::Duration kEventTimeout = absl::Seconds(3);
+  auto event_pending = [&]() {
+    pollfd pfd = {.fd = setup.local.channel->fd, .events = POLLIN};
+    return poll(&pfd, 1, /*timeout=*/0) == 1 && (pfd.revents & POLLIN) != 0;
+  };
+  auto consume_event = [&]() {
+    ASSERT_NO_FATAL_FAILURE(CheckEvent(setup.local.channel, setup.local.cq));
+    ibv_ack_cq_events(setup.local.cq, /*nevents=*/1);
+  };
+  // Polls local.cq until it is empty, adding the number of completions to
+  // `*polled`.
+  auto drain = [&](int* polled) {
+    ibv_wc wc;
+    int result;
+    while ((result = ibv_poll_cq(setup.local.cq, 1, &wc)) > 0) {
+      ASSERT_EQ(wc.status, IBV_WC_SUCCESS);
+      ++*polled;
+    }
+    ASSERT_EQ(result, 0);
+  };
+
+  // Waits for and consumes a CQ event. Only call this when the CQ was armed and
+  // then polled empty while a completion was still outstanding, which is when
+  // an event is guaranteed.
+  auto await_event = [&]() {
+    if (!IsReady(setup.local.channel, kEventTimeout)) {
+      int late = 0;
+      ASSERT_NO_FATAL_FAILURE(drain(&late));
+      FAIL() << (late > 0 ? "Lost CQ event: a completion was added to an armed "
+                            "CQ without generating an event"
+                          : "Completion did not arrive");
+    }
+    ASSERT_NO_FATAL_FAILURE(consume_event());
+  };
+
+  enum Variant { kRearmWithoutPoll = 0, kPollBeforeRearm = 1, kNumVariants };
+  // Feedback state that steers Write 2's completion towards the arm.
+  //   skew < 0: -skew unsignaled Writes are posted between Write 1 and Write 2,
+  //             which delays Write 2's completion relative to Write 1's event.
+  //   skew > 0: the arm is delayed by skew * kArmDelayUnit after Write 1's
+  //             event.
+  static constexpr int kMaxSpacers = 128;
+  static constexpr int kMaxArmDelayUnits = 1000;
+  static constexpr absl::Duration kArmDelayUnit = absl::Microseconds(20);
+  struct VariantState {
+    double skew = 0;
+    double step = 1;
+    bool last_visible = false;
+    int rounds = 0;
+    int write2_visible_at_arm = 0;
+    int write2_after_arm = 0;
+  };
+
+  auto run_rounds = [&]() {
+    VariantState variants[kNumVariants];
+    static constexpr int kMaxRounds = 4000;
+    static constexpr int kMinRounds = 50;
+    static constexpr double kMaxStep = 16;
+    static constexpr absl::Duration kMaxDuration = absl::Seconds(20);
+    const absl::Time deadline = absl::Now() + kMaxDuration;
+    std::vector<ibv_send_wr> wrs;
+    int round = 0;
+    for (; round < kMaxRounds && (round < kMinRounds || absl::Now() < deadline);
+         ++round) {
+      const Variant variant = static_cast<Variant>(round % kNumVariants);
+      VariantState& v = variants[variant];
+      ++v.rounds;
+      const int spacers = v.skew < 0 ? static_cast<int>(-v.skew + 0.5) : 0;
+      const absl::Duration arm_delay =
+          v.skew > 0 ? static_cast<int>(v.skew + 0.5) * kArmDelayUnit
+                     : absl::ZeroDuration();
+      SCOPED_TRACE(testing::Message()
+                   << "round=" << round << " variant=" << variant
+                   << " spacers=" << spacers << " arm_delay=" << arm_delay);
+
+      // The CQ is empty and nothing is outstanding. Discard events left over
+      // from the previous round, then arm and post, with a single doorbell,
+      // [Write 1 -> `spacers` unsignaled Writes -> Write 2].
+      while (event_pending()) {
+        ASSERT_NO_FATAL_FAILURE(consume_event());
+      }
+      ASSERT_EQ(ibv_req_notify_cq(setup.local.cq, kNotifyAny), 0);
+      wrs.assign(spacers + 2, verbs_util::CreateWriteWr(
+                                  /*wr_id=*/1, &setup.sge, /*num_sge=*/1,
+                                  setup.buffer.data(), setup.mr->rkey));
+      for (size_t i = 0; i < wrs.size(); ++i) {
+        const bool last = i + 1 == wrs.size();
+        wrs[i].send_flags = (i == 0 || last) ? IBV_SEND_SIGNALED : 0;
+        wrs[i].next = last ? nullptr : &wrs[i + 1];
+      }
+      ibv_send_wr* bad_wr = nullptr;
+      ASSERT_EQ(ibv_post_send(setup.local.qp, wrs.data(), &bad_wr), 0);
+
+      // Wait for Write 1's event, then re-arm while Write 2's completion is
+      // (ideally) on its way to the CQ.
+      ASSERT_NO_FATAL_FAILURE(await_event());
+      int polled = 0;
+      if (variant == kPollBeforeRearm) {
+        ASSERT_NO_FATAL_FAILURE(drain(&polled));
+      }
+      if (arm_delay > absl::ZeroDuration()) {
+        const absl::Time arm_time = absl::Now() + arm_delay;
+        while (absl::Now() < arm_time) {
+        }
+      }
+      ASSERT_EQ(ibv_req_notify_cq(setup.local.cq, kNotifyAny), 0);
+      ASSERT_NO_FATAL_FAILURE(drain(&polled));
+
+      // Steer towards the point where Write 2's completion shows up right as
+      // the CQ is armed: back off quickly while the outcome repeats, and
+      // settle once it alternates.
+      const bool visible = polled == 2;
+      ++(visible ? v.write2_visible_at_arm : v.write2_after_arm);
+      v.step = (visible == v.last_visible) ? std::min(kMaxStep, v.step * 2)
+                                           : std::max(1.0, v.step / 2);
+      v.last_visible = visible;
+      v.skew = std::clamp(v.skew + (visible ? -v.step : v.step),
+                          -static_cast<double>(kMaxSpacers),
+                          static_cast<double>(kMaxArmDelayUnits));
+
+      // The CQ was armed and then polled empty, so each completion that is
+      // still outstanding must generate an event.
+      while (polled < 2) {
+        ASSERT_NO_FATAL_FAILURE(await_event());
+        ASSERT_EQ(ibv_req_notify_cq(setup.local.cq, kNotifyAny), 0);
+        ASSERT_NO_FATAL_FAILURE(drain(&polled));
+      }
+      ASSERT_EQ(polled, 2);
+    }
+
+    LOG(INFO) << "Rounds: " << round
+              << ", background completions: " << flood_completions.load();
+    for (int i = 0; i < kNumVariants; ++i) {
+      LOG(INFO) << "Variant " << i << ": rounds=" << variants[i].rounds
+                << " write2_visible_at_arm="
+                << variants[i].write2_visible_at_arm
+                << " write2_after_arm=" << variants[i].write2_after_arm
+                << " skew=" << variants[i].skew;
+    }
+  };
+  run_rounds();
+
+  stop_flood.store(true);
+  flood_thread.join();
+  EXPECT_EQ(flood_errors.load(), 0);
 }
 
 }  // namespace rdma_unit_test
